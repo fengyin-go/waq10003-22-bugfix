@@ -1,7 +1,10 @@
-import { MODULE_BY_KEY } from '@/data/modules'
+import { DERIVED_FIELDS, MODULE_BY_KEY } from '@/data/modules'
 import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
 import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
 import { domainFor } from '@/domain'
+import { formatMeters, parseLength } from '@/domain/measure'
+import * as datapackDomain from '@/domain/datapack'
+import * as levelingDomain from '@/domain/leveling'
 
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
@@ -31,18 +34,32 @@ export function listEntries(key: string, filters: Record<string, string> = {}): 
 
 export function createEntry(key: string, values: Record<string, string>): ActionResult {
   const meta = moduleMeta(key)
-  const missing = domainFor(key).validate(values)
-  if (missing.length) {
-    return { ok: false, message: `缺少必填字段：${missing.join('、')}` }
+  const problem = domainFor(key).validate(values)
+  if (problem.length) {
+    return { ok: false, message: `缺少必填字段：${problem.join('、')}` }
   }
   const rows = listRows(key)
   const id = Math.max(0, ...rows.map((row) => Number(row.id) || 0)) + 1
+  // 派生字段只由流转写入；登记时留空，长度原样保留实填值。
   const entry: EntryRow = {
     id,
-    ...Object.fromEntries(meta.fields.map((field) => [field, values[field]?.trim() ?? ''])),
+    ...Object.fromEntries(
+      meta.fields.map((field) => [field, DERIVED_FIELDS.has(field) ? '' : values[field]?.trim() ?? '']),
+    ),
     status: meta.statuses[0],
     pending: true,
     abnormal: false,
+  }
+  // 水准路线登记时就把长度核验记在原单上；不合格的落为待补核，长度和单位原样保留。
+  if (key === levelingDomain.MODULE) {
+    const review = levelingDomain.measureLength(entry)
+    entry[levelingDomain.LENGTH_FIELD] = review.message
+    if (!review.valid) {
+      entry.status = levelingDomain.LENGTH_REVIEW_STATUS
+      entry.abnormal = true
+      saveRows(key, [...rows, entry])
+      return { ok: false, message: `${meta.entity}测段长度无效：${review.message}。原单已按待补核登记，补齐长度和单位后再办` }
+    }
   }
   saveRows(key, [...rows, entry])
   return { ok: true, message: `${meta.entity}已登记` }
@@ -67,6 +84,53 @@ export function runAction(key: string, id: number, action: string): ActionResult
     }
   }
   const lastStatus = meta.statuses[meta.statuses.length - 1]
+
+  // 水准路线：长度核验和签认结果分开落盘。长度不合格只置待补核，原单原样保留。
+  if (key === levelingDomain.MODULE && (action === '确认记录' || action === '提交确认')) {
+    const review = levelingDomain.measureLength(rows[index])
+    const updated: EntryRow = {
+      ...rows[index],
+      [levelingDomain.LENGTH_FIELD]: review.message,
+    }
+    if (!review.valid) {
+      updated.status = levelingDomain.LENGTH_REVIEW_STATUS
+      updated.pending = true
+      updated.abnormal = true
+      saveRows(key, replaceRow(rows, index, updated))
+      return { ok: false, message: `${meta.entity}测段长度无效：${review.message}。原单已保留实填长度，待补核` }
+    }
+    updated.status = target
+    updated.pending = target !== lastStatus && target !== '已确认'
+    updated.abnormal = NEGATIVE_ACTIONS.some((verb) => action.startsWith(verb))
+    saveRows(key, replaceRow(rows, index, updated))
+    return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」，${review.message}` }
+  }
+
+  if (key === datapackDomain.MODULE && action === '确认记录') {
+    const plan = datapackDomain.planDelivery(rows[index], datapackDomain.resolveRoutes(rows[index]['交付内容'], listRows('leveling')))
+    const acceptedText = plan.accepted.map((route) => `${datapackDomain.formatRoute(route)} ${formatMeters(route.meters ?? 0)} m`).join('；')
+    const deferredText = plan.deferred.map(datapackDomain.describeUnshipped).join('；')
+    const total = Math.round(plan.accepted.reduce((sum, route) => sum + (route.meters ?? 0), 0) * 1e6) / 1e6
+    if (plan.accepted.length === 0 && datapackDomain.parseRouteRefs(rows[index]['交付内容']).length > 0) {
+      return { ok: false, message: `交付清单里没有可计入的路线：${deferredText || '交付内容里没有可识别的路线引用'}` }
+    }
+    const updated: EntryRow = {
+      ...rows[index],
+      status: target,
+      pending: target !== lastStatus && target !== '已确认',
+      abnormal: NEGATIVE_ACTIONS.some((verb) => action.startsWith(verb)),
+      [datapackDomain.ACCEPTED_FIELD]: acceptedText,
+      [datapackDomain.METERS_FIELD]: plan.accepted.length ? formatMeters(total) : '',
+      [datapackDomain.DEFERRED_FIELD]: deferredText,
+      [datapackDomain.SCOPE_FIELD]: String(rows[index][datapackDomain.SCOPE_FIELD] || rows[index]['交付内容'] || ''),
+    }
+    saveRows(key, replaceRow(rows, index, updated))
+    return {
+      ok: true,
+      message: `${meta.entity}已${action}，当前状态「${target}」。实交 ${formatMeters(total)} m${deferredText ? `；未交：${deferredText}` : ''}`,
+    }
+  }
+
   const updated: EntryRow = {
     ...rows[index],
     status: target,
@@ -77,6 +141,12 @@ export function runAction(key: string, id: number, action: string): ActionResult
   next[index] = updated
   saveRows(key, next)
   return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」` }
+}
+
+function replaceRow(rows: EntryRow[], index: number, row: EntryRow): EntryRow[] {
+  const next = [...rows]
+  next[index] = row
+  return next
 }
 
 export function resetModule(key: string): PageResult {

@@ -19,8 +19,8 @@ export const MODULES: ModuleMeta[] = [
     name: "水准路线",
     entity: "水准路线",
     desc: "水准路线由负责人核对起点点名与终点点名后，执行确认记录。",
-    fields: ["起点点名", "终点点名", "测段长度", "登记编号", "负责人", "生效版本", "附注"],
-    statuses: ["草稿", "待确认", "已确认", "已撤回"],
+    fields: ["起点点名", "终点点名", "测段长度", "登记编号", "负责人", "生效版本", "附注", "长度核验"],
+    statuses: ["草稿", "待确认", "已确认", "待补核", "已撤回"],
     actions: ["确认记录", "提交确认", "撤回记录"],
     hold: {"source": "cpoint", "match_field": "起点点名", "action": "确认路线", "source_status": "已确认", "message": "起点控制点尚未确认，无法确认水准路线"},
     actionTargets: {"确认记录": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"},
@@ -211,11 +211,11 @@ export const MODULES: ModuleMeta[] = [
     name: "数据交付",
     entity: "数据交付",
     desc: "数据交付由负责人核对交付内容与接收单位后，执行确认记录。",
-    fields: ["交付内容", "接收单位", "交付日期", "登记编号", "负责人", "生效版本", "附注"],
+    fields: ["交付内容", "接收单位", "交付日期", "登记编号", "负责人", "生效版本", "附注", "交付范围", "实交路线", "实交米数", "未交路线"],
     statuses: ["草稿", "待确认", "已确认", "已撤回"],
     actions: ["确认记录", "提交确认", "撤回记录"],
     hold: {"source": "qacheck", "match_field": "交付内容", "action": "确认交付", "source_status": "已确认", "message": "质量检查尚未确认，无法交付数据"},
-    actionTargets: {"确认记录": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"},
+    actionTargets: {"确认记录": "已确认", "提交确认": "待确认", "撤回记录": "已撤回", "签交": "已确认"},
     metrics: ["数据交付总数", "待确认数据交付", "已确认数据交付"],
   },
 ]
@@ -223,6 +223,9 @@ export const MODULES: ModuleMeta[] = [
 export const MODULE_BY_KEY: Map<string, ModuleMeta> = new Map(
   MODULES.map((item) => [item.key, item]),
 )
+
+// 由业务流转写入的派生字段，登记时不让人手填。
+export const DERIVED_FIELDS = new Set(['长度核验', '实交路线', '实交米数', '未交路线', '交付范围'])
 
 export function moduleMeta(key: string): ModuleMeta {
   const meta = MODULE_BY_KEY.get(key)

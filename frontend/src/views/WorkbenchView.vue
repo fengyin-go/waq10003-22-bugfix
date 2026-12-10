@@ -73,7 +73,7 @@
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
         <h3>登记{{ meta.entity }}</h3>
-        <label v-for="field in meta.fields" :key="field" class="create-field">
+        <label v-for="field in createFields" :key="field" class="create-field">
           <span>{{ field }}</span>
           <input v-model="createValues[field]" :data-testid="`create-${field}`" :required="meta.fields.slice(0, 3).includes(field)" />
         </label>
@@ -103,6 +103,7 @@ import {
   moduleMeta,
   runAction as applyAction,
 } from '@/api/local-service'
+import { DERIVED_FIELDS } from '@/data/modules'
 import type { EntryRow } from '@/data/types'
 
 const props = defineProps<{ moduleKey: string }>()
@@ -112,6 +113,8 @@ const total = ref(0)
 const errorMessage = ref('')
 const filters = ref<Record<string, string>>({})
 const filterFields = meta.fields.slice(0, 3)
+// 派生字段只读，登记表单不让人手填。
+const createFields = meta.fields.filter((field) => !DERIVED_FIELDS.has(field))
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
@@ -145,7 +148,7 @@ async function exportRows() {
 }
 
 function openCreate() {
-  createValues.value = Object.fromEntries(meta.fields.map((field) => [field, '']))
+  createValues.value = Object.fromEntries(createFields.map((field) => [field, '']))
   errorMessage.value = ''
   showCreate.value = true
 }
@@ -153,27 +156,34 @@ function openCreate() {
 async function submitCreate() {
   creating.value = true
   errorMessage.value = ''
+  let failure = ''
   try {
     const result = await createEntry(meta.key, createValues.value)
-    if (!result.ok) throw new Error(result.message)
-    showCreate.value = false
+    // 长度不合格时也会按待补核落单，关掉表单让原单在列表里可见。
     await reload()
+    if (result.ok) showCreate.value = false
+    else failure = result.message
   } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '登记失败'
+    failure = error instanceof Error ? error.message : '登记失败'
   } finally {
     creating.value = false
+    if (failure) errorMessage.value = failure
   }
 }
 
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
+  let failure = ''
   try {
     const result = await applyAction(meta.key, Number(row.id), action)
-    if (!result.ok) throw new Error(result.message)
+    // 失败的流转也可能改了状态（例如长度不合格落为待补核），列表要跟上。
     await reload()
+    if (!result.ok) failure = result.message
   } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '操作失败'
+    failure = error instanceof Error ? error.message : '操作失败'
+    await reload()
   }
+  if (failure) errorMessage.value = failure
 }
 
 let requestNumber = 0
